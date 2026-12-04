@@ -8,7 +8,12 @@
     body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
     textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
     button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    .status { margin: 1rem 0 .5rem; padding: .6rem .8rem; border-radius: .4rem; }
+    .status[data-kind="ready"] { background: #e8f5e9; }
+    .status[data-kind="manual"] { background: #fff4e5; }
+    .status[data-kind="error"] { background: #fdecea; }
+    .status:empty { display: none; }
+    .topic { font-weight: 600; }
   </style>
 </head>
 <body>
@@ -18,18 +23,87 @@
     <textarea id="message" rows="4"></textarea>
     <button type="submit">Разобрать заявку</button>
   </form>
-  <pre id="result" aria-live="polite"></pre>
+
+  <p id="status" class="status" aria-live="polite"></p>
+  <section id="suggestion" hidden>
+    <p>Тема: <span id="topic" class="topic"></span></p>
+    <label for="draft">Черновик ответа (можно править перед отправкой)</label>
+    <textarea id="draft" rows="5"></textarea>
+  </section>
+
   <script type="module">
+    const TOPIC_LABELS = { delivery: "Доставка", pricing: "Цены и стоимость", other: "Другое" };
     const form = document.querySelector("form");
-    const result = document.querySelector("#result");
+    const message = document.querySelector("#message");
+    const button = form.querySelector("button");
+    const statusEl = document.querySelector("#status");
+    const suggestion = document.querySelector("#suggestion");
+    const topicEl = document.querySelector("#topic");
+    const draftEl = document.querySelector("#draft");
+
+    // Номер последнего запроса: ответ на устаревший запрос не перезапишет экран.
+    let lastRequest = 0;
+    let controller = null;
+
+    function showStatus(kind, text) {
+      statusEl.dataset.kind = kind;
+      statusEl.textContent = text;
+    }
+
+    // Старый черновик убираем всегда, когда нет свежего: его можно отправить клиенту по ошибке.
+    function clearSuggestion() {
+      suggestion.hidden = true;
+      topicEl.textContent = "";
+      draftEl.value = "";
+    }
+
+    function render(reply) {
+      if (reply.status === "ready") {
+        topicEl.textContent = TOPIC_LABELS[reply.topic] ?? reply.topic;
+        draftEl.value = reply.draft;
+        suggestion.hidden = false;
+        showStatus("ready", "Готово. Проверьте тему и черновик, прежде чем отвечать клиенту.");
+        return;
+      }
+      clearSuggestion();
+      if (reply.status === "invalid_input") {
+        showStatus("error", "Введите текст заявки.");
+      } else {
+        showStatus("manual", "Автоматический разбор не получился. Разберите заявку вручную: определите тему и напишите ответ сами.");
+      }
+    }
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      const text = message.value;
+      clearSuggestion();
+      if (text.trim() === "") {
+        showStatus("error", "Введите текст заявки.");
+        return;
+      }
+
+      controller?.abort();
+      controller = new AbortController();
+      const requestId = ++lastRequest;
+      showStatus("pending", "Разбираем заявку…");
+      button.disabled = true;
+
+      try {
+        const response = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+          signal: controller.signal,
+        });
+        const reply = await response.json().catch(() => ({ status: "manual_review" }));
+        if (requestId !== lastRequest) return;
+        render(response.ok || response.status === 400 ? reply : { status: "manual_review" });
+      } catch (error) {
+        if (error.name === "AbortError" || requestId !== lastRequest) return;
+        render({ status: "manual_review" });
+      } finally {
+        if (requestId === lastRequest) button.disabled = false;
+      }
     });
   </script>
 </body>
